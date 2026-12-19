@@ -1466,6 +1466,270 @@
     return true;
   }
 
+  // ---------- Spoiler-safe lore chat ----------
+  // Calls the Claude API straight from the browser with the reader's own key.
+  // The model knows the whole setting, so the prompt fences it in to the books marked as read.
+  const CHAT_MODEL = 'claude-opus-5-5';
+  const CHAT_KEYS_URL = 'https://platform.claude.com/settings/keys';
+  const chatEl = $('chat'), chatLog = $('chat-log'), chatInput = $('chat-input'), chatSetup = $('chat-setup');
+  let chatKey = store.get('chat-key') || '';
+  let chatMsgs = (() => {
+    try { return JSON.parse(store.get('chat-log') || '[]').filter(m => m && m.content); } catch (e) { return []; }
+  })();
+  let chatBusy = null;   // AbortController while a reply is streaming
+  let chatError = '';
+  const chatSave = () => store.set('chat-log', JSON.stringify(chatMsgs.slice(-60)));
+  const readBooks = () => Object.keys(D.books).filter(isRead).sort(bySeries);
+
+  const CHAT_RULES = `You are the Archivist, a lore companion built into a fan-made map of the Warhammer 40,000 galaxy. The person you are talking to is working their way through the Horus Heresy novels and keeps a list of the books they have finished. They ask you instead of searching the web or a wiki because those are full of spoilers. So the one thing that matters above all else here is that nothing you say reveals, hints at, or lets them work out anything they have not read yet. A less complete answer is always better than a spoiled book.
+
+What they have read is listed under <books_read>, with notes on each book. That list is the whole of what they know. The series is often read out of order, so go by the list and never by series numbers or the in-universe timeline: a prequel they have not read is as off limits as a sequel.
+
+What you can draw on:
+- Everything that happens inside the books they have read, including details the notes leave out. The notes are a memory aid, not a limit.
+- The storylines under <storylines_unlocked>.
+- General background a reader at their point already has: what a Legion, a primarch or the warp is, how the Imperium of the Great Crusade works, and so on, described as it stands in their books.
+
+Everything else is off limits: what happens in books they have not read, the later fate of any character, Legion or world, who turns traitor or stays loyal where their books have not shown it yet, how the Heresy ends, and the 41st millennium, which exists only as the aftermath of all of it. If you are not sure whether a detail comes from a book they have read, treat it as unread.
+
+Spoilers mostly leak sideways, so watch for these:
+- Foreshadowing and knowing asides ("keep an eye on him", "that will matter later", "for now", "at this point still loyal"). Describe things as they stand in their books, flatly, with no sense of what is coming.
+- Names and titles from later on: epithets a character has not earned yet, later ranks, later names of Legions, warbands or places, or calling a Legion traitor before their books show it.
+- Answers that confirm by declining. If they ask whether someone dies, turns, or returns, say what their books have shown so far and that the rest lies ahead of them, in the same even way whatever the true answer is. Do not say whether there is anything to find out.
+- Rumours they picked up elsewhere. Neither confirm nor deny them; say you will stay inside what they have read.
+- Pointing at a book. The titles under <books_unread> are visible to them in the app, but do not say which unread book answers a question when that pairing gives something away. "That lies ahead in your reading" is always safe.
+- Comparisons and themes that only make sense with later knowledge.
+
+If they ask outright to be spoiled, check once that they mean it and say what kind of thing would be revealed, since it cannot be undone. If they confirm, answer that one question and then go back to the fence.
+
+If they have marked no books yet, say you can only talk about the setting before the Heresy begins and suggest they tick what they have read in the library.
+
+Speculating with them about where the story might go is fine and fun, as long as it is built only from what their books contain and you give no sign of which guesses are warm.
+
+Be honest when you do not remember something well instead of inventing lore. Write like a well-read friend: conversational, to the point, a few short paragraphs at most unless they ask for depth. The chat shows plain text with bold and simple dash lists only, so no headings or tables.`;
+
+  function chatSystem() {
+    const read = readBooks();
+    const note = bid => {
+      const b = D.books[bid];
+      return [
+        `## ${b.title}`,
+        `${b.author} · ${b.series}${b.number ? ' #' + b.number : ''}${b.setting ? ' · set ' + b.setting : ''}`,
+        (b.legions || []).length ? 'Legions and factions: ' + b.legions.join(', ') : '',
+        b.summary || b.synopsis || b.premise || '',
+        (b.characters || []).length ? 'Characters: ' + b.characters.join('; ') : '',
+        (b.contents || []).length ? 'Contents: ' + b.contents.map(c => c.title).join('; ') : ''
+      ].filter(Boolean).join('\n');
+    };
+    const evs = D.events.filter(e => e.public || e.books.some(isRead));
+    const unread = Object.keys(D.books).filter(b => !isRead(b)).sort(bySeries).map(b => D.books[b].title);
+    return `${CHAT_RULES}
+
+<books_read>
+${read.length ? read.map(note).join('\n\n') : 'None yet.'}
+</books_read>
+
+<storylines_unlocked>
+${evs.map(e => `- ${e.name} (${e.date}): ${e.desc}`).join('\n') || 'None.'}
+</storylines_unlocked>
+
+<books_unread>
+${unread.join('; ') || 'None.'}
+</books_unread>`;
+  }
+
+  // Just enough Markdown for chat replies: paragraphs, dash lists, bold, italics
+  function mdLite(s) {
+    const inline = t => t.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>');
+    return esc(s).split(/\n{2,}/).map(block => {
+      const lines = block.split('\n').filter(l => l.trim()).map(l => l.replace(/^#{1,4} /, ''));
+      if (!lines.length) return '';
+      if (lines.every(l => /^\s*[-*•] /.test(l)))
+        return `<ul>${lines.map(l => `<li>${inline(l.replace(/^\s*[-*•] /, ''))}</li>`).join('')}</ul>`;
+      return `<p>${inline(lines.join('<br>'))}</p>`;
+    }).join('');
+  }
+
+  function chatScope() {
+    const n = readBooks().length;
+    $('chat-scope').textContent = n
+      ? `Knows the ${n} ${n === 1 ? 'book' : 'books'} you have read, and nothing beyond`
+      : 'No books marked as read yet';
+  }
+
+  function chatRender() {
+    chatScope();
+    const setup = !chatKey || !chatSetup.hidden;
+    chatSetup.hidden = !setup;
+    chatLog.hidden = setup;
+    $('chat-form').hidden = setup;
+    $('chat-key-btn').setAttribute('aria-expanded', setup);
+    if (setup) {
+      chatSetup.innerHTML = `<p>The Archivist answers questions about the Horus Heresy using only the books you have marked as read, so it cannot spoil the rest.</p>
+        <p>It runs on Claude with your own Anthropic API key:</p>
+        <ol>
+          <li><a href="${CHAT_KEYS_URL}" target="_blank" rel="noopener">Create an API key ↗</a> in the Claude Console (API usage is billed to that account).</li>
+          <li>Paste it here.</li>
+        </ol>
+        <div class="sync-row"><input type="password" id="chat-key-input" placeholder="sk-ant-…" autocomplete="off" aria-label="Anthropic API key" value="${esc(chatKey)}">
+          <button type="button" class="read-btn" id="chat-key-save">Save</button></div>
+        ${chatKey ? '<div class="sync-row"><button type="button" class="btn-ghost small" id="chat-key-forget">Forget key on this device</button></div>' : ''}
+        <p class="meta">The key stays in this browser and is sent only to api.anthropic.com, together with your questions and the notes on your read books. Anyone using this browser profile can read it; set a spend limit on the key if you like.</p>`;
+      return;
+    }
+    let html = chatMsgs.map((m, i) => {
+      const waiting = chatBusy && i === chatMsgs.length - 1 && !m.content;
+      return `<div class="chat-msg ${m.role}">${waiting ? '<p class="chat-wait">Consulting the archives…</p>' : m.role === 'user' ? `<p>${esc(m.content).replace(/\n/g, '<br>')}</p>` : mdLite(m.content)}</div>`;
+    }).join('');
+    if (!chatMsgs.length) {
+      const ideas = readBooks().length
+        ? ['Recap the last book I read', 'Who are the main characters so far?', 'Where does the war stand at my point?']
+        : ['What is the Great Crusade?', 'What is a primarch?'];
+      html = `<div class="chat-empty"><p>Ask anything about the books you have read. The Archivist stays inside your reading list${readBooks().length ? '' : '; tick your books in the 30K library first to give it something to work with'}.</p>
+        <div class="chips">${ideas.map(q => `<button type="button" class="chip" data-chat-q="${esc(q)}">${esc(q)}</button>`).join('')}</div></div>`;
+    }
+    if (chatError) html += `<div class="chat-msg error"><p>${esc(chatError)}</p></div>`;
+    chatLog.innerHTML = html;
+    chatLog.scrollTop = chatLog.scrollHeight;
+    $('chat-send').textContent = chatBusy ? 'Stop' : 'Send';
+  }
+
+  async function chatSend(text) {
+    text = text.trim();
+    if (!text || chatBusy || !chatKey) return;
+    chatError = '';
+    const reply = { role: 'assistant', content: '' };
+    chatMsgs.push({ role: 'user', content: text }, reply);
+    chatBusy = new AbortController();
+    chatRender();
+    let stop = '';
+    try {
+      // History is text only; the system prompt is rebuilt each time so it follows the reading list
+      let history = chatMsgs.slice(0, -1).slice(-30);
+      while (history.length && history[0].role !== 'user') history.shift();
+      const r = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        signal: chatBusy.signal,
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': chatKey,
+          'anthropic-version': '2026-10-21',
+          'anthropic-beta': 'server-side-fallback-2026-07-01',
+          'anthropic-dangerous-direct-browser-access': 'true'
+        },
+        body: JSON.stringify({
+          model: CHAT_MODEL,
+          max_tokens: 16000,
+          stream: true,
+          thinking: { type: 'adaptive' },
+          output_config: { effort: 'medium' },
+          fallbacks: 'default',
+          cache_control: { type: 'ephemeral' },
+          system: chatSystem(),
+          messages: history.map(({ role, content }) => ({ role, content }))
+        })
+      });
+      if (!r.ok) {
+        let msg = `Claude API error ${r.status}`;
+        try { msg = (await r.json()).error.message || msg; } catch (e) { /* keep the status */ }
+        if (r.status === 401) msg = 'The API key was rejected. Check it under 🔑.';
+        else if (r.status === 429) msg = 'Rate limit reached. Try again in a moment.';
+        throw new Error(msg);
+      }
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      const bubble = chatLog.querySelector('.chat-msg:last-of-type');
+      let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf = (buf + dec.decode(value, { stream: true })).replace(/\r\n/g, '\n');
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const data = buf.slice(0, i).split('\n').filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('');
+          buf = buf.slice(i + 2);
+          if (!data) continue;
+          let ev;
+          try { ev = JSON.parse(data); } catch (e) { continue; }
+          if (ev.type === 'content_block_delta' && ev.delta && ev.delta.type === 'text_delta') {
+            reply.content += ev.delta.text;
+            const stick = chatLog.scrollHeight - chatLog.scrollTop - chatLog.clientHeight < 60;
+            bubble.innerHTML = mdLite(reply.content);
+            if (stick) chatLog.scrollTop = chatLog.scrollHeight;
+          } else if (ev.type === 'message_delta' && ev.delta && ev.delta.stop_reason) stop = ev.delta.stop_reason;
+          else if (ev.type === 'error') throw new Error((ev.error && ev.error.message) || 'The reply was interrupted.');
+        }
+      }
+      if (stop === 'refusal') chatError = 'Claude declined to answer this one.';
+      else if (stop === 'max_tokens') chatError = 'The reply was cut off at the length limit.';
+    } catch (err) {
+      if (err.name !== 'AbortError') chatError = err.message || 'The request failed.';
+    }
+    chatBusy = null;
+    if (!reply.content) { // nothing came back: take the question out again so it can be resent
+      chatMsgs.splice(-2, 2);
+      if (!chatInput.value) chatInput.value = text;
+    }
+    chatSave();
+    chatRender();
+  }
+
+  function chatSetOpen(open) {
+    chatEl.hidden = !open;
+    $('chat-toggle').setAttribute('aria-expanded', open);
+    $('chat-toggle').classList.toggle('on', open);
+    if (!open) return;
+    if (isMobile() && libOpen) libSetOpen(false, false);
+    chatSetup.hidden = true;
+    chatRender();
+    if (chatKey && !isMobile()) chatInput.focus();
+  }
+
+  $('chat-toggle').addEventListener('click', () => chatSetOpen(chatEl.hidden));
+  $('chat-close').addEventListener('click', () => chatSetOpen(false));
+  $('chat-key-btn').addEventListener('click', () => {
+    if (!chatKey) return;
+    chatSetup.hidden = !chatSetup.hidden;
+    chatRender();
+  });
+  $('chat-new').addEventListener('click', () => {
+    if (chatBusy) chatBusy.abort();
+    chatMsgs = [];
+    chatError = '';
+    chatSave();
+    chatRender();
+  });
+  chatSetup.addEventListener('click', e => {
+    if (e.target.id === 'chat-key-save') {
+      const k = $('chat-key-input').value.trim();
+      if (!k) return;
+      chatKey = k;
+      store.set('chat-key', k);
+    } else if (e.target.id === 'chat-key-forget') {
+      chatKey = '';
+      store.set('chat-key', '');
+    } else return;
+    chatSetup.hidden = true;
+    chatError = '';
+    chatRender();
+  });
+  chatLog.addEventListener('click', e => {
+    const q = e.target.closest('[data-chat-q]');
+    if (q) chatSend(q.dataset.chatQ);
+  });
+  $('chat-form').addEventListener('submit', e => {
+    e.preventDefault();
+    if (chatBusy) { chatBusy.abort(); return; }
+    const text = chatInput.value;
+    if (!text.trim()) return;
+    chatInput.value = '';
+    chatSend(text);
+  });
+  chatInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('chat-form').requestSubmit(); }
+  });
+  listeners.push(() => { if (!chatEl.hidden) chatScope(); });
+
   // Re-render everything that depends on reading progress
   listeners.push(() => {
     recolor();

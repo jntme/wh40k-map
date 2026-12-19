@@ -15,6 +15,12 @@ Tick books as read in the library or with **Mark as read** on a book. The list s
 
 Every sealed item has a **Reveal anyway** link.
 
+### Asking the Archivist
+
+**💬 Ask** opens a chat that answers lore questions from the books you have marked as read, and nothing else: it gets the notes on your read books and your unlocked storylines, and is told to treat everything beyond them as unread, however the question is phrased. Ask it outright for a spoiler and it checks once before answering.
+
+It runs on Claude (`claude-opus-5-5`) through your own [Anthropic API key](https://platform.claude.com/settings/keys), which you paste once per device. The key stays in the browser and goes only to `api.anthropic.com`; usage is billed to your API account. The fence is an instruction to a model that knows the whole setting, so it is very good but not a guarantee.
+
 ### Syncing your reading list across devices
 
 The reading list lives in the browser. To share it between devices, the library's **☁ Sync** button connects it to a private GitHub Gist:
